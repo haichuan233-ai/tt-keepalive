@@ -1,0 +1,61 @@
+name: Patch TauriTavern KeepAlive
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: '官方 TauriTavern iOS IPA 下载链接'
+        required: true
+        default: 'https://github.com/Darkatse/TauriTavern/releases/download/v2.5.1/TauriTavern-2.5.1-ios-arm64.ipa'
+
+jobs:
+  patch:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build KeepAlive.dylib and insert_dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -shared -fobjc-arc -arch arm64 -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation -framework AVFoundation -framework UIKit \
+            -install_name @executable_path/Frameworks/KeepAlive.dylib \
+            KeepAlive.m -o KeepAlive.dylib
+
+          git clone --depth 1 https://github.com/Tyilo/insert_dylib.git
+          xcrun clang -x c insert_dylib/insert_dylib/main.c -o insert_dylib_bin
+
+      - name: Download and Patch IPA
+        run: |
+          curl -fL -o orig.ipa "${{ github.event.inputs.ipa_url }}"
+          mkdir work && unzip -q orig.ipa -d work
+          APP_DIR=$(find work/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          BIN_NAME=$(python3 -c "import plistlib,sys; print(plistlib.load(open(sys.argv[1],'rb'))['CFBundleExecutable'])" "$APP_DIR/Info.plist")
+
+          mkdir -p "$APP_DIR/Frameworks"
+          cp KeepAlive.dylib "$APP_DIR/Frameworks/KeepAlive.dylib"
+
+          ./insert_dylib_bin --all-yes --inplace "@executable_path/Frameworks/KeepAlive.dylib" "$APP_DIR/$BIN_NAME"
+
+          python3 - "$APP_DIR/Info.plist" << 'EOF'
+          import plistlib, sys
+          p = sys.argv[1]
+          with open(p, 'rb') as f:
+              data = plistlib.load(f)
+          modes = data.get('UIBackgroundModes', [])
+          if 'audio' not in modes:
+              modes.append('audio')
+          data['UIBackgroundModes'] = modes
+          with open(p, 'wb') as f:
+              plistlib.dump(data, f)
+          EOF
+
+          (cd work && zip -qry ../TauriTavern-KeepAlive.ipa Payload)
+
+      - name: Upload Patched IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: TauriTavern-KeepAlive
+          path: TauriTavern-KeepAlive.ipa
